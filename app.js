@@ -1,4 +1,4 @@
-import { parseLrc, bestLine, formatTime } from "./lyrics.js";
+import { parseLrc, bestLine, estimateClip, formatTime } from "./lyrics.js";
 
 const form = document.getElementById("form");
 const qInput = document.getElementById("q");
@@ -15,7 +15,7 @@ form.addEventListener("submit", async (e) => {
   try {
     const matches = await search(query, songInput.value.trim());
     statusEl.textContent = matches.length ? "" : "No matches. Try adding the song title or artist.";
-    for (const m of matches) resultsEl.append(await renderMatch(m));
+    for (const m of matches) resultsEl.append(await renderMatch(m, query));
   } catch (err) {
     statusEl.textContent = "Something went wrong: " + err.message;
   }
@@ -79,22 +79,25 @@ function linkFor(track, videoId, seconds) {
   return "https://www.youtube.com/results?search_query=" + encodeURIComponent(`${track.artistName} ${track.trackName}`);
 }
 
-async function renderMatch({ track, hit }) {
+async function renderMatch({ track, hit }, query) {
   const li = document.createElement("li");
   let videoId = null;
   const lines = parseLrc(track.syncedLyrics);
-  let picked = hit ? { time: hit.time, text: hit.text } : null;
+  let pickedIndex = hit ? lines.findIndex((line) => line.time === hit.time && line.text === hit.text) : -1;
 
-  li.innerHTML = `<div class="title"></div><div class="artist"></div><div class="line"></div><div class="actions"></div><div class="preview" hidden><iframe allow="autoplay; encrypted-media" allowfullscreen></iframe><select class="version"></select><div class="offset"><button data-d="-5">−5s</button><button data-d="-1">−1s</button><span></span><button data-d="1">+1s</button><button data-d="5">+5s</button></div><div class="clip">Clip length: <button data-l="-5">−5s</button><button data-l="-1">−1s</button><span class="len"></span><button data-l="1">+1s</button><button data-l="5">+5s</button></div><p class="hint">Out of sync? Nudge until the lyric lines up, then Share.</p></div><ul class="lyrics" hidden></ul>`;
+  li.innerHTML = `<div class="title"></div><div class="artist"></div><div class="line"></div><div class="actions"></div><div class="preview" hidden><iframe allow="autoplay; encrypted-media" allowfullscreen></iframe><select class="version"></select><div class="offset"><button data-d="-5">−5s</button><button data-d="-1">−1s</button><span></span><button data-d="1">+1s</button><button data-d="5">+5s</button></div><div class="clip">Clip length: <button data-l="-5">−5s</button><button data-l="-1">−1s</button><span class="len"></span><button data-l="1">+1s</button><button data-l="5">+5s</button></div><p class="hint">Timing is estimated from synced lyrics, not detected from audio. Nudge if needed.</p></div><ul class="lyrics" hidden></ul>`;
   li.querySelector(".title").textContent = track.trackName;
   li.querySelector(".artist").textContent = track.artistName;
   const lineEl = li.querySelector(".line");
   const lyricsEl = li.querySelector(".lyrics");
 
   const offsetKey = `${track.artistName} ${track.trackName}`;
-  const startTime = () => Math.max(0, (picked ? picked.time - 2 : 0) + (offsets[offsetKey] || 0)); // lead in a little
-  let clipLen = 15;
-  const endTime = () => startTime() + clipLen;
+  const picked = () => lines[pickedIndex];
+  let timing = estimateClip(lines, pickedIndex, query, track.duration);
+  const estimate = () => timing || { start: 0, end: 15 };
+  const startTime = () => Math.max(0, estimate().start + (offsets[offsetKey] || 0));
+  let lengthAdjustment = 0;
+  const endTime = () => Math.max(startTime() + 1, estimate().end + (offsets[offsetKey] || 0) + lengthAdjustment);
   const currentLink = () => {
     if (!videoId) return linkFor(track, videoId, startTime());
     const u = new URL("clip.html", location.href);
@@ -106,12 +109,15 @@ async function renderMatch({ track, hit }) {
   const offsetLabel = previewEl.querySelector(".offset span");
   const loadPreview = () => {
     offsetLabel.textContent = `${(offsets[offsetKey] || 0) > 0 ? "+" : ""}${offsets[offsetKey] || 0}s`;
-    previewEl.querySelector(".len").textContent = `${clipLen}s`;
+    previewEl.querySelector(".len").textContent = `${Math.ceil(endTime()) - Math.floor(startTime())}s`;
     frame.src = `https://www.youtube.com/embed/${videoId}?start=${Math.floor(startTime())}&end=${Math.ceil(endTime())}&autoplay=1&playsinline=1&rel=0`;
   };
-  const currentText = () => `🎵 ${track.trackName} – ${track.artistName}` + (picked ? ` (${formatTime(picked.time)})` : "");
+  const currentText = () => `🎵 ${track.trackName} – ${track.artistName}` + (picked() ? ` (${formatTime(picked().time)})` : "");
   const refresh = () => {
-    lineEl.textContent = picked ? `“${picked.text}” at ${formatTime(picked.time)}` : "No lyric match. Tap “Lyrics” and pick a line.";
+    const line = picked();
+    lineEl.textContent = line
+      ? `“${line.text}” at ${formatTime(line.time)} (${timing?.matched ? "estimated word timing" : "estimated line timing"})`
+      : "No lyric match. Tap “Lyrics” and pick a line.";
   };
 
   const actions = li.querySelector(".actions");
@@ -119,11 +125,13 @@ async function renderMatch({ track, hit }) {
   const toggle = Object.assign(document.createElement("button"), { textContent: "Lyrics" });
   const share = Object.assign(document.createElement("button"), { className: "share", textContent: "Share" });
 
-  for (const l of lines) {
+  for (const [index, l] of lines.entries()) {
     const row = document.createElement("li");
     row.textContent = l.text;
     row.addEventListener("click", () => {
-      picked = { time: l.time, text: l.text };
+      pickedIndex = index;
+      timing = estimateClip(lines, pickedIndex, query, track.duration);
+      lengthAdjustment = 0;
       lyricsEl.querySelectorAll(".sel").forEach((e) => e.classList.remove("sel"));
       row.classList.add("sel");
       refresh();
@@ -158,7 +166,8 @@ async function renderMatch({ track, hit }) {
     loadPreview();
   });
   previewEl.querySelectorAll("[data-l]").forEach((b) => b.addEventListener("click", () => {
-    clipLen = Math.max(1, clipLen + Number(b.dataset.l));
+    lengthAdjustment = Math.max(startTime() + 1, endTime() + Number(b.dataset.l)) -
+      estimate().end - (offsets[offsetKey] || 0);
     loadPreview();
   }));
   previewEl.querySelectorAll("[data-d]").forEach((b) => b.addEventListener("click", () => {
